@@ -573,15 +573,47 @@ async def test_config_invalid_selection_error(native):
     assert form["errors"] == {CONF_AI_TASK_ENTITY: "ai_task_missing_entity"}
 
 
+async def test_video_analyzer_resolves_local_media_before_native_ai_task(
+    native, frames
+):
+    """Resolve the video and the resulting attachments through HA, offline."""
+    native.hass.http = Mock()
+    assert await native.hass.async_add_executor_job(setup, native.hass, {})
+    clip = native.media / "door.mp4"
+    await native.hass.async_add_executor_job(clip.write_bytes, b"synthetic clip")
+    process = Mock(spec=asyncio.subprocess.Process)
+    process.returncode = 0
+    payload = b"".join(base64.b64decode(frame) for frame in frames)
+    process.stdout = Mock(read=AsyncMock(side_effect=[payload, b""]))
+    with patch("asyncio.create_subprocess_exec", return_value=process) as start:
+        result = await native.hass.services.async_call(
+            DOMAIN,
+            "video_analyzer",
+            {
+                "provider": "adapter",
+                "message": "Count objects",
+                "video_file": "media-source://media_source/local/door.mp4",
+                "max_frames": 5,
+                "model": "glimpse-v1",
+                "include_filename": True,
+            },
+            blocking=True,
+            return_response=True,
+        )
+    args = start.await_args.args
+    assert args[args.index("-i") + 1] == str(clip)
+    assert result["response_text"] == native.entity.result
+    assert native.entity.contents[0] == [base64.b64decode(frame) for frame in frames]
+    instructions = native.entity.tasks[0].instructions
+    assert "door (frame 1)" in instructions
+    assert "The attached images are frames from a video. Count objects" in instructions
+    assert list(native.media.iterdir()) == [clip]
+
+
 @pytest.mark.parametrize(
     "service,method,prefix",
     [
         ("image_analyzer", "add_images", ""),
-        (
-            "video_analyzer",
-            "add_videos",
-            "The attached images are frames from a video. ",
-        ),
         (
             "stream_analyzer",
             "add_streams",

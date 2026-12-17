@@ -1,11 +1,17 @@
 """Unit tests for media_handlers.py module."""
-import pytest
-from unittest.mock import Mock, patch, AsyncMock, MagicMock
-from PIL import Image
-import io
+import asyncio
 import base64
+import io
+import logging
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 from homeassistant.exceptions import ServiceValidationError
+from PIL import Image
+
 from custom_components.llmvision.media_handlers import MediaProcessor
 
 
@@ -40,28 +46,6 @@ class _StreamingContent:
             yield chunk
 
 
-class _FakeAsyncWriter:
-    """Async file writer compatible with aiofile.async_open usage."""
-
-    def __init__(self, path):
-        self._path = path
-        self._file = None
-
-    async def __aenter__(self):
-        self._file = open(self._path, "wb")
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        if self._file is not None:
-            self._file.close()
-        return False
-
-    async def write(self, data):
-        if self._file is None:
-            raise RuntimeError("Writer not opened")
-        self._file.write(data)
-
-
 class TestMediaProcessor:
     """Test MediaProcessor class."""
 
@@ -70,7 +54,9 @@ class TestMediaProcessor:
         """Create a mock Home Assistant instance."""
         hass = Mock()
         hass.loop = Mock()
-        hass.loop.run_in_executor = AsyncMock()
+        hass.loop.run_in_executor = AsyncMock(
+            side_effect=lambda _executor, func, *args: func(*args)
+        )
         hass.states = Mock()
         hass.states.get = Mock()
         hass.config = Mock()
@@ -114,9 +100,6 @@ class TestMediaProcessor:
     @pytest.mark.asyncio
     async def test_save_clip_writes_base64_image(self, processor, tmp_path):
         """_save_clip should decode base64 image payloads before writing."""
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
         output = tmp_path / "snapshot.jpg"
 
         with patch("custom_components.llmvision.media_handlers.os.makedirs"):
@@ -130,9 +113,6 @@ class TestMediaProcessor:
     @pytest.mark.asyncio
     async def test_expose_image_uses_frame_path_once(self, processor, tmp_path):
         """_expose_image should derive image data from a file only for the first keyframe."""
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
         source = tmp_path / "frame.jpg"
         source.write_bytes(_make_jpeg_bytes("navy"))
         processor._save_clip = AsyncMock()
@@ -156,9 +136,6 @@ class TestMediaProcessor:
     @pytest.mark.asyncio
     async def test_select_keyframe_index_picks_lowest_similarity(self, processor):
         """_select_keyframe_index should return the most dissimilar candidate."""
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
         processor._similarity_score = Mock(side_effect=[0.8, 0.2, 0.5])
 
         result = await processor._select_keyframe_index(
@@ -205,9 +182,6 @@ class TestMediaProcessor:
     @pytest.mark.asyncio
     async def test_resize_image_with_image_path(self, processor, tmp_path):
         """resize_image should support file-based inputs."""
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
         image_path = tmp_path / "photo.jpg"
         image_path.write_bytes(_make_jpeg_bytes("green"))
 
@@ -256,29 +230,6 @@ class TestMediaProcessor:
         assert result == b"ok"
 
     @pytest.mark.asyncio
-    async def test_fetch_streams_to_target_file(self, processor, tmp_path):
-        """_fetch should stream large responses to disk when target_file is provided."""
-        target = tmp_path / "clip.mp4"
-        response = SimpleNamespace(
-            ok=True,
-            status=200,
-            content=_StreamingContent([b"abc", b"def"]),
-        )
-        processor.session.get.return_value = _AsyncResponseContext(response)
-
-        with patch(
-            "custom_components.llmvision.media_handlers.async_open",
-            side_effect=lambda path, mode: _FakeAsyncWriter(path),
-        ):
-            result = await processor._fetch(
-                "http://camera/clip.mp4",
-                target_file=str(target),
-            )
-
-        assert result is None
-        assert target.read_bytes() == b"abcdef"
-
-    @pytest.mark.asyncio
     async def test_fetch_returns_none_after_exhausted_errors(self, processor):
         """_fetch should return None after repeated exceptions."""
         processor.session.get.side_effect = RuntimeError("boom")
@@ -304,9 +255,6 @@ class TestMediaProcessor:
         async def fake_sleep(delay):
             clock["now"] += delay
 
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
         processor.hass.states.get.return_value = SimpleNamespace(
             attributes={"entity_picture": "/api/camera_proxy/camera.front"}
         )
@@ -474,251 +422,263 @@ class TestMediaProcessor:
                 expose_images=False,
             )
 
-    @pytest.mark.asyncio
-    async def test_add_video_returns_selected_frames_in_capture_order(self, processor):
-        """Selected video keyframes should be added in capture order."""
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
-        frame_bytes = [
-            _make_jpeg_bytes("black"),
-            _make_jpeg_bytes("gray"),
-            _make_jpeg_bytes("white"),
-        ]
-        encoded_by_frame = {
-            frame_bytes[0]: "encoded-0",
-            frame_bytes[1]: "encoded-1",
-            frame_bytes[2]: "encoded-2",
-        }
+    @pytest.fixture
+    def ffmpeg(self, processor):
+        """Keep the real JPEG processing, substituting only the subprocess."""
+        process = Mock(spec=asyncio.subprocess.Process)
+        process.stdout = Mock(read=AsyncMock(return_value=b""))
+        process.stderr = None
+        process.returncode = 0
+        with patch("asyncio.create_subprocess_exec", return_value=process) as start:
+            yield start
 
-        class FakeStdout:
-            def __init__(self, chunks):
-                self._chunks = list(chunks)
+    @pytest.fixture
+    def download(self, processor, tmp_path, monkeypatch):
+        """Stream synthetic bytes to a real temporary file."""
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        response = SimpleNamespace(ok=True, content=_StreamingContent([b"abc", b"def"]))
+        processor.session.get.return_value = _AsyncResponseContext(response)
+        return response
 
-            async def read(self, _size):
-                if self._chunks:
-                    return self._chunks.pop(0)
-                return b""
-
-        class FakeProcess:
-            def __init__(self, payload):
-                self.pid = 1234
-                self.stdout = FakeStdout([payload, b""])
-                self.stderr = None
-                self.returncode = 0
-
-            async def wait(self):
-                return self.returncode
-
-        processor._similarity_score = Mock(side_effect=[0.9, 0.1])
-        processor.resize_image = AsyncMock(
-            side_effect=lambda target_width, image_data=None, **kwargs: encoded_by_frame[
-                image_data or b""
+    @pytest.mark.parametrize("split", [False, True])
+    async def test_video_selection_is_independent_of_pipe_chunks(
+        self, processor, ffmpeg, split
+    ):
+        """Always keep the first frame and the most movement, in capture order."""
+        frames = [_make_jpeg_bytes(c) for c in ("black", "red", "gray", "white")]
+        payload = b"".join(frames)
+        # Split both JPEG markers across reads, or deliver all frames at once.
+        chunks = (
+            [payload]
+            if not split
+            else [
+                frames[0][:-1],
+                frames[0][-1:] + frames[1][:1],
+                frames[1][1:],
+                frames[2],
+                frames[3],
             ]
         )
+        ffmpeg.return_value.stdout.read.side_effect = [*chunks, b""]
+        processor._similarity_score = Mock(side_effect=[0.8, 0.3, 0.1])
+        processor.resize_image = AsyncMock(
+            side_effect=lambda target_width, image_data: frames.index(image_data)
+        )
 
-        with patch(
-            "custom_components.llmvision.media_handlers.asyncio.create_subprocess_exec",
-            AsyncMock(return_value=FakeProcess(b"".join(frame_bytes))),
-        ):
-            await processor.add_video(
-                video_path="/tmp/test_clip.mp4",
-                base_url="http://ha.local",
-                max_frames=3,
-                target_width=128,
-                include_filename=False,
-                expose_images=False,
-            )
+        await processor.add_video("/tmp/clip.mp4", "http://ha.local", max_frames=3)
 
         assert [
             call.kwargs["base64_image"]
             for call in processor.client.add_frame.call_args_list
-        ] == ["encoded-0", "encoded-1", "encoded-2"]
+        ] == [0, 2, 3]
 
-    @pytest.mark.asyncio
-    async def test_add_video_signs_api_path_and_exposes_keyframe(self, processor):
-        """add_video should sign local API paths and expose the selected keyframe."""
-        processor.hass.loop.run_in_executor.side_effect = (
-            lambda _executor, func, *args: func(*args)
-        )
-        frame_bytes = [_make_jpeg_bytes("black")]
-        temp_video = "/tmp/signed-video.mp4"
-
-        class FakeStdout:
-            def __init__(self, chunks):
-                self._chunks = list(chunks)
-
-            async def read(self, _size):
-                if self._chunks:
-                    return self._chunks.pop(0)
-                return b""
-
-        class FakeProcess:
-            def __init__(self):
-                self.pid = 55
-                self.stdout = FakeStdout([b"".join(frame_bytes), b""])
-                self.stderr = None
-                self.returncode = 0
-
-            async def wait(self):
-                return self.returncode
-
-        class FakeTempFile:
-            name = temp_video
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-        processor.resize_image = AsyncMock(return_value="encoded-frame")
-        processor._select_keyframe_index = AsyncMock(return_value=0)
+    async def test_video_signs_only_download_and_removes_clip(
+        self, processor, ffmpeg, download, tmp_path, caplog
+    ):
+        signed = "/api/signed/path?authSig=synthetic-signature"
+        ffmpeg.return_value.stdout.read.side_effect = [
+            b"\xff\xd8invalid\xff\xd9",
+            _make_jpeg_bytes("red"),
+            _make_jpeg_bytes("blue"),
+            b"",
+        ]
         processor._expose_image = AsyncMock()
-        processor._fetch = AsyncMock(return_value=None)
 
-        with patch(
-            "custom_components.llmvision.media_handlers.async_sign_path",
-            return_value="/api/signed/path?authSig=1",
-        ), patch(
-            "custom_components.llmvision.media_handlers.tempfile.NamedTemporaryFile",
-            return_value=FakeTempFile(),
-        ), patch(
-            "custom_components.llmvision.media_handlers.os.path.exists",
-            side_effect=lambda path: path == temp_video,
-        ), patch(
-            "custom_components.llmvision.media_handlers.os.path.getsize",
-            return_value=10,
-        ), patch(
-            "custom_components.llmvision.media_handlers.os.remove",
-        ), patch(
-            "custom_components.llmvision.media_handlers.asyncio.create_subprocess_exec",
-            AsyncMock(return_value=FakeProcess()),
+        def start(*args, **kwargs):
+            clip = Path(args[args.index("-i") + 1])
+            assert clip.parent == tmp_path
+            assert clip.read_bytes() == b"abcdef"
+            return ffmpeg.return_value
+
+        ffmpeg.side_effect = start
+        with (
+            patch(
+                "custom_components.llmvision.media_handlers.async_sign_path",
+                return_value=signed,
+            ),
+            patch(
+                "custom_components.llmvision.media_handlers.get_url",
+                return_value="http://ha.local",
+            ),
+            caplog.at_level(logging.DEBUG),
         ):
             await processor.add_video(
-                video_path="/api/frigate/notifications/test/clip.mp4",
-                base_url="http://ha.local",
+                "/api/frigate/notifications/test/clip.mp4",
                 max_frames=1,
-                target_width=128,
                 include_filename=True,
                 expose_images=True,
             )
 
+        processor.session.get.assert_called_once_with("http://ha.local" + signed)
+        processor.client.add_frame.assert_called_once()
         assert (
-            processor.client.add_frame.call_args.kwargs["filename"]
-            == "path?authSig=1 (frame 1)"
+            processor.client.add_frame.call_args.kwargs["filename"] == "path (frame 1)"
         )
+        assert "synthetic-signature" not in caplog.text
         processor._expose_image.assert_awaited_once()
+        assert not list(tmp_path.iterdir())
 
-    @pytest.mark.asyncio
-    async def test_add_video_raises_when_http_download_is_empty(
-        self, processor, tmp_path
+    @pytest.mark.parametrize("partial", [False, True])
+    async def test_failed_download_never_reaches_ffmpeg(
+        self, processor, ffmpeg, download, tmp_path, partial, caplog
     ):
-        """add_video should fail when the downloaded remote clip is empty."""
-        temp_video = tmp_path / "download.mp4"
+        async def chunks():
+            if partial:
+                yield b"partial"
+                raise ConnectionError("synthetic-query")
 
-        class FakeTempFile:
-            def __init__(self, path):
-                self.name = str(path)
-
-            def __enter__(self):
-                temp_video.write_bytes(b"")
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-        processor._fetch = AsyncMock(return_value=None)
-
-        with patch(
-            "custom_components.llmvision.media_handlers.tempfile.NamedTemporaryFile",
-            return_value=FakeTempFile(temp_video),
-        ), pytest.raises(ServiceValidationError, match="Failed to fetch video"):
+        download.content.iter_any = chunks
+        with (
+            patch("asyncio.sleep", AsyncMock()),
+            pytest.raises(
+                ServiceValidationError, match="Failed to fetch video"
+            ) as error,
+        ):
             await processor.add_video(
-                video_path="http://example.com/clip.mp4",
-                base_url="http://ha.local",
-                max_frames=1,
-                target_width=128,
-                include_filename=False,
-                expose_images=False,
+                "https://example.invalid/clip.mp4?token=synthetic-query", ""
             )
 
-    @pytest.mark.asyncio
-    async def test_add_video_raises_when_no_frames_are_extracted(self, processor):
-        """add_video should fail cleanly if ffmpeg yields no JPEG frames."""
+        ffmpeg.assert_not_awaited()
+        assert not list(tmp_path.iterdir())
+        assert "synthetic-query" not in str(error.value) + caplog.text
 
-        class FakeStdout:
-            async def read(self, _size):
-                return b""
+    async def test_video_retry_replaces_partial_download(
+        self, processor, download, tmp_path
+    ):
+        async def partial():
+            yield b"unfinished"
+            raise ConnectionError
 
-        class FakeProcess:
-            def __init__(self):
-                self.pid = 44
-                self.stdout = FakeStdout()
-                self.stderr = None
-                self.returncode = 0
+        failed = SimpleNamespace(ok=True, content=SimpleNamespace(iter_any=partial))
+        processor.session.get.side_effect = [
+            _AsyncResponseContext(failed),
+            _AsyncResponseContext(download),
+        ]
+        clip = tmp_path / "clip.mp4"
+        await processor._fetch(
+            "https://example.invalid/a.mp4", str(clip), retry_delay=0
+        )
+        assert clip.read_bytes() == b"abcdef"
 
-            async def wait(self):
-                return self.returncode
+    async def test_cancel_during_download_removes_partial_clip(
+        self, processor, ffmpeg, download, tmp_path
+    ):
+        started = asyncio.Event()
 
-        with patch(
-            "custom_components.llmvision.media_handlers.asyncio.create_subprocess_exec",
-            AsyncMock(return_value=FakeProcess()),
-        ), pytest.raises(ServiceValidationError, match="No frames extracted"):
-            await processor.add_video(
-                video_path="/tmp/empty.mp4",
-                base_url="http://ha.local",
-                max_frames=1,
-                target_width=128,
-                include_filename=False,
-                expose_images=False,
+        async def chunks():
+            yield b"partial"
+            started.set()
+            await asyncio.Event().wait()
+
+        download.content.iter_any = chunks
+        job = asyncio.create_task(
+            processor.add_video("https://example.invalid/a.mp4", "")
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        ffmpeg.assert_not_awaited()
+        assert not list(tmp_path.iterdir())
+
+    async def test_launch_failure_removes_clip(
+        self, processor, ffmpeg, download, tmp_path
+    ):
+        ffmpeg.side_effect = FileNotFoundError("ffmpeg")
+        with pytest.raises(ServiceValidationError, match="ffmpeg"):
+            await processor.add_video("https://example.invalid/clip.mp4", "")
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.parametrize(
+        ("returncode", "missing_stdout", "error"),
+        [
+            (0, False, "No frames extracted"),
+            (0, True, "stdout not available"),
+            (1, False, "return code 1"),
+        ],
+    )
+    async def test_invalid_ffmpeg_output(
+        self, processor, ffmpeg, returncode, missing_stdout, error
+    ):
+        ffmpeg.return_value.returncode = returncode
+        if missing_stdout:
+            ffmpeg.return_value.stdout = None
+        with pytest.raises(ServiceValidationError, match=error):
+            await processor.add_video("/tmp/local.mp4", "")
+        processor.client.add_frame.assert_not_called()
+
+    @pytest.mark.parametrize("failure", [TimeoutError, asyncio.CancelledError, OSError])
+    async def test_interrupted_video_stops_process_and_removes_clip(
+        self, processor, ffmpeg, download, tmp_path, failure
+    ):
+        process = ffmpeg.return_value
+        process.returncode = None
+        process.stdout.read.side_effect = failure
+        expected = (
+            failure if failure is asyncio.CancelledError else ServiceValidationError
+        )
+        with pytest.raises(expected):
+            await processor.add_video("https://example.invalid/clip.mp4", "")
+
+        process.kill.assert_called_once()
+        process.communicate.assert_awaited_once()
+        processor.client.add_frame.assert_not_called()
+        assert not list(tmp_path.iterdir())
+
+    async def test_ffmpeg_timeout_covers_wait_after_eof(self, processor, ffmpeg):
+        process = ffmpeg.return_value
+        process.returncode = None
+        process.wait.side_effect = asyncio.Event().wait
+        with (
+            patch("custom_components.llmvision.media_handlers._FFMPEG_TIMEOUT", 0),
+            pytest.raises(ServiceValidationError, match="timed out"),
+        ):
+            await asyncio.wait_for(processor.add_video("/tmp/clip.mp4", ""), 2)
+
+        process.wait.assert_awaited_once()
+        process.kill.assert_called_once()
+        process.communicate.assert_awaited_once()
+
+    async def test_video_failure_cancels_and_joins_other_clips(self, processor):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def process(video_path, **kwargs):
+            if video_path == "bad.mp4":
+                await started.wait()
+                raise ServiceValidationError("failed clip")
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        processor.add_video = process
+        with pytest.raises(ServiceValidationError, match="failed clip"):
+            await asyncio.wait_for(
+                processor.add_videos(
+                    ["bad.mp4", "other.mp4"], [], 2, 128, False, False
+                ),
+                2,
             )
-
-    @pytest.mark.asyncio
-    async def test_add_video_raises_when_stdout_is_missing(self, processor):
-        """add_video should reject ffmpeg processes without a stdout pipe."""
-
-        class FakeProcess:
-            def __init__(self):
-                self.pid = 77
-                self.stdout = None
-                self.stderr = None
-                self.returncode = 0
-
-            async def wait(self):
-                return self.returncode
-
-        with patch(
-            "custom_components.llmvision.media_handlers.asyncio.create_subprocess_exec",
-            AsyncMock(return_value=FakeProcess()),
-        ), pytest.raises(ServiceValidationError, match="stdout not available"):
-            await processor.add_video(
-                video_path="/tmp/no-stdout.mp4",
-                base_url="http://ha.local",
-                max_frames=1,
-                target_width=128,
-                include_filename=False,
-                expose_images=False,
-            )
+        assert stopped.is_set()
 
     @pytest.mark.asyncio
     async def test_add_videos_processes_event_ids(self, processor):
         """add_videos should convert event ids into Frigate clip URLs."""
         processor.add_video = AsyncMock()
 
-        with patch(
-            "custom_components.llmvision.media_handlers.get_url",
-            return_value="http://ha.local",
-        ):
-            result = await processor.add_videos(
-                video_paths=["/tmp/local.mp4"],
-                event_ids=["abc123"],
-                max_frames=2,
-                target_width=128,
-                include_filename=False,
-                expose_images=False,
-            )
+        paths = ["/tmp/local.mp4"]
+        result = await processor.add_videos(
+            video_paths=paths,
+            event_ids=["abc123"],
+            max_frames=2,
+            target_width=128,
+            include_filename=False,
+            expose_images=False,
+        )
 
+        assert paths == ["/tmp/local.mp4"]
         assert result is processor.client
         assert processor.add_video.await_count == 2
         assert any(
