@@ -2,7 +2,7 @@ from datetime import datetime
 from .timeline import Timeline
 from .providers import Request
 from .memory import Memory
-from .media_handlers import MediaProcessor
+from .media_handlers import MediaProcessor, video_filename
 import os, re
 from datetime import timedelta
 from homeassistant.util import dt as dt_util
@@ -578,7 +578,7 @@ async def _create_event(
         if len(image_entities) > 0:
             camera_name = image_entities[0]
         elif len(video_paths) > 0:
-            camera_name = video_paths[0].split("/")[-1].replace(".mp4", "")
+            camera_name = video_filename(video_paths[0]).removesuffix(".mp4")
         else:
             camera_name = ""
 

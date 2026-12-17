@@ -1,30 +1,42 @@
+import asyncio
 import base64
 import io
-import os
-import uuid
 import logging
-import time
-import asyncio
+import os
 import tempfile
-from aiofile import async_open
+import time
+import uuid
+from bisect import insort
+from contextlib import suppress
 from datetime import timedelta
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from functools import partial
+from urllib.parse import parse_qs, urlsplit
+
+import numpy as np
+from aiofile import async_open
+from aiohttp import ClientError
 from homeassistant.components.http.auth import async_sign_path
-from homeassistant.components.media_source import is_media_source_id
 from homeassistant.components.media_player.browse_media import (
     async_process_play_media_url,
 )
-
-from urllib.parse import urlparse
-from functools import partial
-from PIL import Image, UnidentifiedImageError
-import numpy as np
+from homeassistant.components.media_source import (
+    async_resolve_media,
+    is_media_source_id,
+)
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import get_url
-from homeassistant.exceptions import ServiceValidationError
+from PIL import Image, UnidentifiedImageError
 
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+_FFMPEG_TIMEOUT = 300
+
+
+def video_filename(path: str) -> str:
+    """Keep query parameters and fragments out of provider labels and events."""
+    return os.path.basename(urlsplit(path.strip()).path)
 
 
 class MediaProcessor:
@@ -132,31 +144,29 @@ class MediaProcessor:
 
         return ssim
 
-    async def _select_keyframe_index(
-        self, reference_frame_bytes, candidate_frames_bytes
-    ):
-        """
-        Pick the index of the frame most different from the reference frame.
-        """
-        # Decode reference to grayscale
-        ref_img = Image.open(io.BytesIO(reference_frame_bytes))
-        try:
-            await self.hass.loop.run_in_executor(None, ref_img.load)
-            ref_gray = np.array(ref_img.convert("L"))
-        finally:
-            ref_img.close()
+    def _score_frame(
+        self, data: bytes, previous: np.ndarray | None
+    ) -> tuple[np.ndarray, float | None]:
+        """Decode and compare in the executor, away from the HA event loop."""
+        with Image.open(io.BytesIO(data)) as image:
+            gray = np.asarray(image.convert("L"))
+        score = None if previous is None else self._similarity_score(previous, gray)
+        return gray, score
 
+    async def _select_keyframe_index(
+        self, reference_frame_bytes: bytes, candidate_frames_bytes: list[bytes]
+    ) -> int:
+        """Pick the frame most different from the reference."""
+        reference, _ = await self.hass.loop.run_in_executor(
+            None, self._score_frame, reference_frame_bytes, None
+        )
         best_idx = 0
-        best_score = float("inf")  # minimize SSIM
-        for idx, frame_bytes in enumerate(candidate_frames_bytes):
-            img = Image.open(io.BytesIO(frame_bytes))
-            try:
-                await self.hass.loop.run_in_executor(None, img.load)
-                curr_gray = np.array(img.convert("L"))
-            finally:
-                img.close()
-            score = self._similarity_score(ref_gray, curr_gray)
-            if score < best_score:
+        best_score = float("inf")
+        for idx, data in enumerate(candidate_frames_bytes):
+            _, score = await self.hass.loop.run_in_executor(
+                None, self._score_frame, data, reference
+            )
+            if score is not None and score < best_score:
                 best_score = score
                 best_idx = idx
         return best_idx
@@ -222,47 +232,44 @@ class MediaProcessor:
         return base64_image
 
     async def _fetch(
-        self, url, target_file=None, max_retries=2, retry_delay=1, entity_name=None
-    ):
-        """Fetch image from url and return image data"""
-        retries = 0
-        entity_prefix = f"Camera {entity_name}: " if entity_name else ""
-        while retries < max_retries:
-            _LOGGER.info(f"Fetching {url} (attempt {retries + 1}/{max_retries})")
+        self,
+        url: str,
+        target_file: str | None = None,
+        max_retries: int = 2,
+        retry_delay: float = 1,
+        entity_name: str | None = None,
+    ) -> bytes | None:
+        """Return a frame, or stream a complete clip to disk before returning."""
+        source = f"Camera {entity_name}" if entity_name else "Media"
+        for attempt in range(max_retries):
+            if attempt:
+                await asyncio.sleep(retry_delay)
             try:
                 async with self.session.get(url) as response:
                     if not response.ok:
                         _LOGGER.warning(
-                            f"{entity_prefix}Couldn't fetch frame (status code: {response.status})"
+                            "%s fetch failed (HTTP %s)", source, response.status
                         )
-                        retries += 1
-                        await asyncio.sleep(retry_delay)
                         continue
-                    # Just read file into buffer
                     if target_file is None:
-                        data = await response.read()
-                        return data
-                    else:  # Save response into file in stream fashion to avoid memory leaks
-                        _LOGGER.debug(f"writing response into file {target_file}")
-                        written = 0
-                        chunks = 0
-                        async with async_open(target_file, "wb") as output:
-                            async for data in response.content.iter_any():
-                                await output.write(data)
-                                written += len(data)
-                                chunks += 1
-                        _LOGGER.debug(
-                            f"wrote {written} bytes ({chunks} chunks) into {target_file}"
-                        )
+                        return await response.read()
 
+                    written = 0
+                    async with async_open(target_file, "wb") as output:
+                        async for data in response.content.iter_any():
+                            await output.write(data)
+                            written += len(data)
+                    if written:
                         return None
-            except Exception as e:
-                _LOGGER.error(f"{entity_prefix}Fetch failed: {e}")
-                retries += 1
-                await asyncio.sleep(retry_delay)
-        _LOGGER.warning(
-            f"{entity_prefix}Failed to fetch {url} after {max_retries} retries"
-        )
+                    _LOGGER.warning("Empty video download")
+            except (ClientError, OSError, RuntimeError) as err:
+                # Client exceptions can contain signed URLs and camera tokens.
+                _LOGGER.warning("%s fetch failed (%s)", source, type(err).__name__)
+
+        if target_file is not None:
+            # A failed stream can leave a nonempty prefix on disk.
+            raise ServiceValidationError("Failed to fetch video")
+        return None
 
     async def record(
         self,
@@ -607,348 +614,215 @@ class MediaProcessor:
                     raise ServiceValidationError(f"Error: {e}")
         return self.client
 
+    async def _read_video_frames(
+        self, stdout: asyncio.StreamReader, max_frames: int
+    ) -> list[tuple[int, bytes]]:
+        """Keep the first frame and the least similar successors in capture order."""
+        first = None
+        best: list[tuple[float, int, bytes]] = []
+        previous = None
+        index = 0
+        buffer = bytearray()
+
+        while chunk := await asyncio.wait_for(stdout.read(65536), timeout=30):
+            # Check the previous byte too: the JPEG end marker may span reads.
+            offset = max(0, len(buffer) - 1)
+            buffer.extend(chunk)
+            while (end := buffer.find(b"\xff\xd9", offset)) != -1:
+                offset = 0
+                start = buffer.find(b"\xff\xd8", 0, end)
+                data = bytes(buffer[start : end + 2]) if start != -1 else b""
+                del buffer[: end + 2]
+                if not data or (first is not None and max_frames == 1):
+                    continue
+                try:
+                    previous, score = await self.hass.loop.run_in_executor(
+                        None, self._score_frame, data, previous
+                    )
+                except UnidentifiedImageError:
+                    _LOGGER.warning("Ignoring invalid JPEG from ffmpeg")
+                    continue
+
+                if score is None:
+                    first = (index, data)
+                else:
+                    # Keep at most max_frames JPEGs, even for long recordings.
+                    insort(best, (score, index, data))
+                    if len(best) >= max_frames:
+                        best.pop()
+                index += 1
+
+        if first is None:
+            return []
+        return [first, *sorted((i, data) for _, i, data in best)]
+
+    async def _extract_video_frames(
+        self, path: str, max_frames: int, *, local: bool
+    ) -> list[tuple[int, bytes]]:
+        """Run ffmpeg with bounded reads, and reap it before releasing the clip."""
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *(["-hwaccel", "auto"] if local else []),
+            "-an",
+            "-sn",
+            "-dn",
+            "-i",
+            path,
+            "-vf",
+            r"select=eq(pict_type\,I)",
+            "-vsync",
+            "0",
+            "-q:v",
+            "5",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(_FFMPEG_TIMEOUT):
+                if process.stdout is None:
+                    raise ServiceValidationError("ffmpeg stdout not available")
+                frames = await self._read_video_frames(process.stdout, max_frames)
+                await process.wait()
+        except TimeoutError as err:
+            raise ServiceValidationError("FFmpeg video processing timed out") from err
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                # wait() alone can hang when the stdout transport is paused.
+                await process.communicate()
+
+        if process.returncode != 0:
+            raise ServiceValidationError(
+                f"FFmpeg failed with return code {process.returncode}"
+            )
+        if not frames:
+            raise ServiceValidationError("No frames extracted from video.")
+        return frames
+
     async def add_video(
         self,
-        video_path,
-        base_url,
-        max_frames=10,
-        target_width=640,
-        include_filename=False,
-        expose_images=False,
-    ):
+        video_path: str,
+        base_url: str | None = None,
+        max_frames: int = 10,
+        target_width: int = 640,
+        include_filename: bool = False,
+        expose_images: bool = False,
+    ) -> None:
+        """Resolve a clip, extract keyframes and add them to the analysis."""
+        if max_frames < 1:
+            raise ServiceValidationError("max_frames must be at least 1")
         try:
-            current_event_id = str(uuid.uuid4())
             video_path = video_path.strip()
-
-            # Resolve media source (media-source://...)
             if is_media_source_id(video_path):
-                _LOGGER.debug(f"Resolving media source id: {video_path}")
-                video_path = async_process_play_media_url(self.hass, video_path)
-                _LOGGER.debug(f"media url = {video_path}")
-
-            # Sign local API URLs unless already signed
-            if video_path.startswith("/api"):
-                if "authSig" not in video_path:
-                    # Add authorization signature with 5 minute expiration
-                    _LOGGER.debug(f"Signing {video_path}")
+                media = await async_resolve_media(
+                    self.hass, video_path, target_media_player=None
+                )
+                video_path = (
+                    str(media.path)
+                    if media.path is not None
+                    else async_process_play_media_url(self.hass, media.url)
+                )
+            elif video_path.startswith("/api/"):
+                if "authSig" not in parse_qs(urlsplit(video_path).query):
                     video_path = async_sign_path(
                         self.hass, video_path, timedelta(minutes=5)
                     )
-                    _LOGGER.debug(f"signed_path = {video_path}")
-                else:
-                    # Already signed, just use it
-                    _LOGGER.debug(f"Already signed {video_path}")
+                video_path = (base_url or get_url(self.hass)) + video_path
 
-                video_path = base_url + video_path
-
-            ffmpeg_tail = [
-                "-vf",  # video filter
-                "select=eq(pict_type\\,I)",  # select only I-frames
-                "-vsync",
-                "0",  # disable v-sync to avoid frame duplication
-                "-q:v",  # quality level for JPEG (lower is better)
-                "5",  # 5 medium quality
-                "-f",
-                "image2pipe",  # output to pipe
-                "-vcodec",
-                "mjpeg",  # encode as mjpeg
-                "-",
-            ]
-            ffmpeg_stderr = None
-            temp_file_path = None
-
-            # If file is served over http(s)
-            if video_path.startswith("http://") or video_path.startswith("https://"):
-                # Download to a seekable temp file so ffmpeg can parse MP4 (moov at end)
-                suffix = os.path.splitext(urlparse(video_path).path)[1] or ".mp4"
-                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    temp_file_path = tmp.name
-                await self._fetch(video_path, target_file=temp_file_path)
-                if (
-                    not os.path.exists(temp_file_path)
-                    or os.path.getsize(temp_file_path) == 0
-                ):
-                    raise ServiceValidationError(
-                        f"Failed to fetch video from {video_path}"
+            name, suffix = os.path.splitext(video_filename(video_path))
+            if urlsplit(video_path).scheme in ("http", "https"):
+                # MP4 metadata may be at the end, so ffmpeg needs a seekable file.
+                with tempfile.NamedTemporaryFile(
+                    suffix=suffix or ".mp4", delete_on_close=False
+                ) as clip:
+                    clip.close()
+                    await self._fetch(video_path, target_file=clip.name)
+                    frames = await self._extract_video_frames(
+                        clip.name, max_frames, local=False
                     )
-
-                ffmpeg_cmd = [
-                    "ffmpeg",
-                    "-hide_banner",  # cleaner logs
-                    "-loglevel",
-                    "error",
-                    # input network robustness if ever used with URLs directly
-                    "-an",
-                    "-sn",
-                    "-dn",
-                    "-i",
-                    temp_file_path,
-                    *ffmpeg_tail,
-                ]
-
-                output = asyncio.subprocess.PIPE
-                error_output = asyncio.subprocess.DEVNULL
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    error_output = asyncio.subprocess.PIPE
-                ffmpeg_stderr = None
-
-                ffmpeg_start = time.monotonic_ns()
-                ffmpeg_timeout = 300  # seconds
-
-                _LOGGER.debug(
-                    f"Running FFMPEG to create keyframes: {' '.join(ffmpeg_cmd)}"
-                )
-                ffmpeg_process = await asyncio.create_subprocess_exec(
-                    *ffmpeg_cmd,
-                    stdout=output,
-                    stderr=error_output,
-                )
-
             else:
-                # Local file
-                ffmpeg_cmd = [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-hwaccel",
-                    "auto",
-                    "-an",
-                    "-sn",
-                    "-dn",
-                    "-i",
-                    video_path,
-                    *ffmpeg_tail,
-                ]
-
-                output = asyncio.subprocess.PIPE
-                error_output = asyncio.subprocess.DEVNULL
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    error_output = None
-
-                ffmpeg_start = time.monotonic_ns()
-                ffmpeg_timeout = 300  # seconds
-
-                _LOGGER.debug(
-                    f"Running FFMPEG to create keyframes: {' '.join(ffmpeg_cmd)}"
-                )
-                ffmpeg_process = await asyncio.create_subprocess_exec(
-                    *ffmpeg_cmd, stdout=output, stderr=error_output
-                )
-                _LOGGER.info(
-                    f"Started ffmpeg pid={ffmpeg_process.pid} (stdin={'inherit' if video_path else 'none'}, "
-                    f"stdout={'pipe' if ffmpeg_process.stdout else 'none'}, stderr={'inherited' if error_output is None else 'devnull'})"
+                frames = await self._extract_video_frames(
+                    video_path, max_frames, local=True
                 )
 
-            previous_frame = None
-            frames = []
-            frame_counter = 0
-            jpeg_buffer = b""
-            first_frame = None
-
-            def find_jpeg_frames(data):
-                frames = []
-                start = 0
-                while True:
-                    soi = data.find(b"\xff\xd8", start)
-                    eoi = data.find(b"\xff\xd9", soi)
-                    if soi == -1 or eoi == -1:
-                        break
-                    frames.append(data[soi : eoi + 2])
-                    start = eoi + 2
-                return frames, data[start:]
-
-            try:
-                per_read_timeout = 30  # seconds
-                # Ensure stdout is readable
-                if ffmpeg_process.stdout is None:
-                    _LOGGER.error("ffmpeg stdout is not a PIPE; cannot read frames")
-                    await ffmpeg_process.wait()
-                    raise ServiceValidationError("ffmpeg stdout not available")
-                # Read until ffmpeg closes stdout
-                while True:
-                    try:
-                        chunk = await asyncio.wait_for(
-                            ffmpeg_process.stdout.read(4096), timeout=per_read_timeout
-                        )
-                    except asyncio.TimeoutError:
-                        _LOGGER.warning(
-                            "Timeout while waiting for ffmpeg stdout read; terminating read loop"
-                        )
-                        break
-
-                    if not chunk:
-                        _LOGGER.debug("ffmpeg stdout closed or returned no data")
-                        break
-
-                    jpeg_buffer += chunk
-                    found_frames, jpeg_buffer = find_jpeg_frames(jpeg_buffer)
-
-                    for jpeg_data in found_frames:
-                        try:
-                            img = Image.open(io.BytesIO(jpeg_data))
-                            await self.hass.loop.run_in_executor(None, img.load)
-                            if img.mode == "RGBA":
-                                img = img.convert("RGB")
-                            current_frame_gray = np.array(img.convert("L"))
-                            if previous_frame is not None:
-                                score = self._similarity_score(
-                                    previous_frame, current_frame_gray
-                                )
-                                frames.append((jpeg_data, score, frame_counter))
-                                _LOGGER.debug(
-                                    f"Appended frame {frame_counter} (score={score:.6f}, bytes={len(jpeg_data)})"
-                                )
-                            else:
-                                # First frame, always include
-                                first_frame = (jpeg_data, frame_counter)
-                                _LOGGER.debug(
-                                    f"Captured first frame {frame_counter} (bytes={len(jpeg_data)})"
-                                )
-
-                            previous_frame = current_frame_gray
-                            frame_counter += 1
-                        except UnidentifiedImageError:
-                            _LOGGER.error(
-                                f"Cannot identify image from ffmpeg pipe at frame {frame_counter}"
-                            )
-                            continue
-                        if frame_counter >= max_frames:
-                            break
-                await ffmpeg_process.wait()
-
-                if (
-                    error_output == asyncio.subprocess.PIPE
-                    and ffmpeg_process.stderr is not None
-                ):
-                    try:
-                        ffmpeg_stderr = await ffmpeg_process.stderr.read()
-                    except Exception:
-                        ffmpeg_stderr = None
-
-            except asyncio.TimeoutError:
-                _LOGGER.info(
-                    f"FFmpeg failed to process video within {ffmpeg_timeout} seconds"
+            key_index = None
+            if expose_images:
+                key_index = await self._select_keyframe_index(
+                    frames[0][1], [data for _, data in frames]
                 )
-                if ffmpeg_process.returncode is not None:
-                    ffmpeg_process.terminate()
 
-            _LOGGER.debug(
-                f"FFmpeg process finished with return code {ffmpeg_process.returncode}"
-            )
-
-            # Cleanup temp file (if any)
-            if temp_file_path and os.path.exists(temp_file_path):
-                try:
-                    os.remove(temp_file_path)
-                except Exception:
-                    pass
-
-            if ffmpeg_process.returncode != 0:
-                msg = f"FFmpeg failed with return code {ffmpeg_process.returncode}"
-                if ffmpeg_stderr:
-                    try:
-                        msg += f": {ffmpeg_stderr.decode(errors='ignore')}"
-                    except Exception:
-                        pass
-                raise ServiceValidationError(msg)
-
-            ffmpeg_time = time.monotonic_ns() - ffmpeg_start
-            _LOGGER.debug(f"FFmpeg took {ffmpeg_time / 1_000_000:.2f} ms")
-
-            if len(frames) == 0 and first_frame is None:
-                raise ServiceValidationError("No frames extracted from video.")
-
-            # Log all frames with scores
-            for fdata, fscore, findex in frames:
-                _LOGGER.debug(f"Extracted frame {findex} with SSIM score {fscore:.6f}")
-
-            # Sort scored frames by SSIM
-            frames.sort(key=lambda x: x[1])
-
-            # Frame selection: prepend first frame, then best-scored (respect max_frames)
-            selected_frames = []
-            remaining = max(0, max_frames)
-
-            if first_frame is not None and remaining > 0:
-                first_data, first_idx = first_frame
-                selected_frames.append((first_data, None, first_idx))
-                remaining -= 1
-
-            best_rest = frames[:remaining]
-            # Keep chronological order for the rest
-            best_rest.sort(key=lambda x: x[2])
-            selected_frames.extend(best_rest)
-
-            # Add frames to client
-            resized_base64 = []
-            for idx, (frame_data, _, _) in enumerate(selected_frames, start=1):
-                resized_image = await self.resize_image(
-                    target_width=target_width, image_data=frame_data
+            for index, (original_index, data) in enumerate(frames):
+                resized = await self.resize_image(
+                    target_width=target_width, image_data=data
                 )
-                resized_base64.append(resized_image)
                 self.client.add_frame(
-                    base64_image=resized_image,
+                    base64_image=resized,
                     filename=(
-                        f"{os.path.splitext(os.path.basename(video_path))[0]} (frame {idx})"
+                        f"{name} (frame {index + 1})"
                         if include_filename
-                        else f"Video frame {idx}"
+                        else f"Video frame {index + 1}"
                     ),
                 )
-
-            if expose_images and selected_frames:
-                # Expose keyframe if requested
-                reference_bytes = selected_frames[0][0]
-                candidate_bytes = [fd for (fd, _, _) in selected_frames]
-                key_idx = await self._select_keyframe_index(
-                    reference_bytes, candidate_bytes
-                )
-                # selected_frames items are (frame_bytes, score, original_index)
-                frame_idx_label = (selected_frames[key_idx][2] or 0) + 1
-                await self._expose_image(
-                    frame_name=str(frame_idx_label),
-                    image_data=resized_base64[key_idx],
-                    uid=str(uuid.uuid4())[:8],
-                )
-        except Exception as e:
-            raise ServiceValidationError(f"Error processing video {video_path}: {e}")
+                if index == key_index:
+                    await self._expose_image(
+                        frame_name=str(original_index + 1),
+                        image_data=resized,
+                        uid=str(uuid.uuid4())[:8],
+                    )
+        except ServiceValidationError:
+            raise
+        except FileNotFoundError as err:
+            raise ServiceValidationError("Video file or ffmpeg not found") from err
+        except (
+            HomeAssistantError,
+            OSError,
+            ValueError,
+            Image.DecompressionBombError,
+        ) as err:
+            raise ServiceValidationError(
+                f"Error processing video ({type(err).__name__})"
+            ) from None
 
     async def add_videos(
         self,
-        video_paths,
-        event_ids,
-        max_frames,
-        target_width,
-        include_filename,
-        expose_images,
+        video_paths: list[str] | None,
+        event_ids: list[str] | None,
+        max_frames: int,
+        target_width: int,
+        include_filename: bool,
+        expose_images: bool,
     ):
-        """Wrapper for client.add_frame for videos"""
-
-        if not video_paths:
-            video_paths = []
-
-        base_url = get_url(self.hass)
-
-        if event_ids:
-            for event_id in event_ids:
-                url = "/api/frigate/notifications/" + event_id + "/clip.mp4"
-                # append to video_paths
-                video_paths.append(url)
-
-        _LOGGER.debug(f"Processing videos: {video_paths}")
-
-        def process_video(video_path):
-            return self.add_video(
-                video_path=video_path,
-                base_url=base_url,
-                max_frames=max_frames,
-                target_width=target_width,
-                include_filename=include_filename,
-                expose_images=expose_images,
-            )
-
-        # Process videos in parallel
-        await asyncio.gather(*map(process_video, video_paths))
+        """Process clips concurrently and stop sibling jobs on failure."""
+        paths = list(video_paths or [])
+        paths.extend(
+            f"/api/frigate/notifications/{event_id}/clip.mp4"
+            for event_id in event_ids or []
+        )
+        try:
+            async with asyncio.TaskGroup() as group:
+                for path in paths:
+                    group.create_task(
+                        self.add_video(
+                            video_path=path,
+                            max_frames=max_frames,
+                            target_width=target_width,
+                            include_filename=include_filename,
+                            expose_images=expose_images,
+                        )
+                    )
+        except* ServiceValidationError as errors:
+            # Preserve the service's single validation error for HA callers.
+            raise errors.exceptions[0] from None
 
         return self.client
 

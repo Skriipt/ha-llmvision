@@ -438,8 +438,14 @@ class TestCreateEventAndUpdateSensor:
                 hass, call, datetime.datetime.now(), {"response_text": "x"}, ""
             )
 
+    @pytest.mark.parametrize(
+        ("entities", "camera"),
+        [(["camera.front"], "camera.front"), ([], "door")],
+    )
     @pytest.mark.anyio
-    async def test_create_event_uses_structured_description_and_camera(self):
+    async def test_create_event_uses_structured_description_and_camera(
+        self, entities, camera
+    ):
         hass = _make_hass()
         settings = Mock()
         settings.data = {"provider": "Settings"}
@@ -449,7 +455,8 @@ class TestCreateEventAndUpdateSensor:
         timeline.create_event = AsyncMock()
         call = _DummyCall(
             store_in_timeline=True,
-            image_entities=["camera.front"],
+            image_entities=entities,
+            video_paths=["https://example.invalid/door.mp4?sig=private/path"],
             response_format="json",
             description_field="summary",
         )
@@ -466,7 +473,7 @@ class TestCreateEventAndUpdateSensor:
         timeline.create_event.assert_awaited_once()
         kwargs = timeline.create_event.await_args.kwargs
         assert kwargs["description"] == "from json"
-        assert kwargs["camera_name"] == "camera.front"
+        assert kwargs["camera_name"] == camera
         assert kwargs["title"] == "Motion detected"
 
     @pytest.mark.anyio
